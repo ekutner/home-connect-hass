@@ -18,13 +18,14 @@ from home_connect_async import Appliance, HomeConnect, Events, ConditionalLogger
 from homeassistant.components.application_credentials import ClientCredential, async_import_client_credential
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET, Platform
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import aiohttp_client, config_entry_oauth2_flow
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import storage
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import ConfigType
 
 from . import api, config_flow
@@ -33,6 +34,10 @@ from .const import *
 from .services import Services
 
 _LOGGER = logging.getLogger(__name__)
+
+# Retry schedule for the initial data load (seconds): 30, 60, 120, ... capped at 30 minutes
+LOAD_RETRY_INITIAL_DELAY = 30
+LOAD_RETRY_MAX_DELAY = 1800
 
 HC_CONFIG_SCHEMA = vol.Schema(
     {
@@ -191,7 +196,14 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
             await hass.config_entries.async_reload(new_entry.entry_id)
 
 
+    # State for retrying the data load when it fails, e.g. when HA starts before the
+    # network or the Home Connect cloud is reachable (common after a power outage).
+    load_retry = {"attempt": 0, "cancel": None}
+
     async def on_data_loaded(homeconnect:HomeConnect):
+        if load_retry["attempt"]:
+            _LOGGER.info("Loaded data for the HomeConnect object after %d failed attempt(s)", load_retry["attempt"])
+        load_retry["attempt"] = 0
         # Save the state of the HomeConnect object to cache
         # if use_cache:
         #     await async_save_to_cache(hass, homeconnect)
@@ -202,7 +214,29 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         homeconnect.subscribe_for_updates()
 
     async def on_data_load_error(homeconnect:HomeConnect, ex:Exception):
-        _LOGGER.error("Failed to load data for the HomeConnect object", exc_info=ex)
+        # The config entry is already set up at this point, so HA will not retry it.
+        # Schedule another load attempt with exponential backoff instead of leaving
+        # all the entities unavailable until the integration is reloaded manually.
+        delay = min(LOAD_RETRY_INITIAL_DELAY * 2 ** load_retry["attempt"], LOAD_RETRY_MAX_DELAY)
+        load_retry["attempt"] += 1
+        _LOGGER.error(
+            "Failed to load data for the HomeConnect object (attempt %d), will retry in %d seconds",
+            load_retry["attempt"], delay,
+            exc_info=ex if load_retry["attempt"] == 1 else None,
+        )
+
+        @callback
+        def retry_load_data(_now:datetime) -> None:
+            load_retry["cancel"] = None
+            homeconnect.start_load_data_task(on_complete=on_data_loaded, on_error=on_data_load_error)
+
+        load_retry["cancel"] = async_call_later(hass, delay, retry_load_data)
+
+    @callback
+    def cancel_load_retry() -> None:
+        if load_retry["cancel"]:
+            load_retry["cancel"]()
+            load_retry["cancel"] = None
 
     # async def on_device_added(appliance:Appliance, event:str):
     #     if use_cache:
@@ -226,6 +260,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     # Add event listener to reload the integration when the config entry options change (because the user edited them in the UI)
     # config_entry.async_on_unload(config_entry.add_update_listener(lambda hass, entry: hass.config_entries.async_reload(entry.entry_id)))
     config_entry.async_on_unload(config_entry.add_update_listener(on_config_entry_update))
+    config_entry.async_on_unload(cancel_load_retry)
 
     # Setup all the callback listeners before starting to load the data
 
