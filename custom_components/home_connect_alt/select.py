@@ -332,6 +332,7 @@ class DelayedOperationSelect(InteractiveEntityBase, SelectEntity):
         self._current = option
         if option == '0:00':
             self._appliance.clear_startonly_option(self._key)
+            self.async_write_ha_state()
             return
         parts = option.split(':')
         delay = int(parts[0])*3600 + int(parts[1])*60
